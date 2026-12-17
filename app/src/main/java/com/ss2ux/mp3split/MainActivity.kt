@@ -585,9 +585,9 @@ fun resolveUriToLongMp3(ctx: Context, uri: Uri): LongMp3? {
             realPath = uri.path
         }
 
-        val path: String
-        if (realPath != null && File(realPath).exists()) {
-            path = realPath
+        val resolvedPath: String? = realPath?.takeIf { File(it).exists() }
+        val path: String = if (resolvedPath != null) {
+            resolvedPath
         } else {
             // 캐시에 복사 (원본은 건드리지 않음)
             val cacheFile = File(ctx.cacheDir, "picked_${System.currentTimeMillis()}_$displayName")
@@ -596,7 +596,7 @@ fun resolveUriToLongMp3(ctx: Context, uri: Uri): LongMp3? {
                     input.copyTo(output)
                 }
             } ?: return null
-            path = cacheFile.absolutePath
+            cacheFile.absolutePath
         }
 
         val durationMs = getDurationMs(path) ?: return null

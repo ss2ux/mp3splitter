@@ -394,17 +394,17 @@ fun SplitScreen() {
                                 progress = 0f
                                 progressText = "준비 중…"
                                 lastResult = null
-                                val result = withContext(Dispatchers.IO) {
+                                val result = try {
                                     splitMp3(sel) { current, total, msg ->
-                                        kotlinx.coroutines.runBlocking(Dispatchers.Main) {
-                                            progress = current.toFloat() / total
-                                            progressText = msg
-                                        }
+                                        progress = if (total > 0) current.toFloat() / total else 0f
+                                        progressText = msg
                                     }
+                                } catch (t: Throwable) {
+                                    "오류: ${t.javaClass.simpleName}: ${t.message ?: "알 수 없음"}"
                                 }
                                 splitting = false
                                 lastResult = result
-                                Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
+                                Toast.makeText(ctx, result.take(200), Toast.LENGTH_LONG).show()
                             }
                         },
                         enabled = parts.size > 1,
@@ -521,38 +521,42 @@ fun formatSize(bytes: Long): String {
  */
 fun scanLongMp3sInDownloads(ctx: Context): List<LongMp3> {
     val result = mutableListOf<LongMp3>()
-    val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-    val projection = arrayOf(
-        MediaStore.Audio.Media._ID,
-        MediaStore.Audio.Media.DISPLAY_NAME,
-        MediaStore.Audio.Media.DURATION,
-        MediaStore.Audio.Media.SIZE,
-        MediaStore.Audio.Media.DATA,
-        MediaStore.Audio.Media.RELATIVE_PATH
-    )
-    val selection = "${MediaStore.Audio.Media.DURATION} > ? AND " +
-            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
-    val args = arrayOf(
-        (SEGMENT_SECONDS * 1000L).toString(),
-        "Download%"
-    )
+    try {
+        val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.SIZE,
+            MediaStore.Audio.Media.DATA,
+            MediaStore.Audio.Media.RELATIVE_PATH
+        )
+        val selection = "${MediaStore.Audio.Media.DURATION} > ? AND " +
+                "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+        val args = arrayOf(
+            (SEGMENT_SECONDS * 1000L).toString(),
+            "Download%"
+        )
 
-    ctx.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
-        val iName = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-        val iDur = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-        val iSize = c.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
-        val iData = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+        ctx.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
+            val iName = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+            val iDur = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+            val iSize = c.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+            val iData = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
 
-        while (c.moveToNext()) {
-            val name = c.getString(iName) ?: continue
-            if (!name.lowercase().endsWith(".mp3")) continue
-            val path = c.getString(iData) ?: continue
-            val dur = c.getLong(iDur)
-            val size = c.getLong(iSize)
-            if (dur > SEGMENT_SECONDS * 1000L && File(path).exists()) {
-                result.add(LongMp3(path, name, dur, size))
+            while (c.moveToNext()) {
+                val name = c.getString(iName) ?: continue
+                if (!name.lowercase().endsWith(".mp3")) continue
+                val path = c.getString(iData) ?: continue
+                val dur = c.getLong(iDur)
+                val size = c.getLong(iSize)
+                if (dur > SEGMENT_SECONDS * 1000L && File(path).exists()) {
+                    result.add(LongMp3(path, name, dur, size))
+                }
             }
         }
+    } catch (_: Exception) {
+        // 권한/미디어스토어 오류 시 빈 목록
     }
     return result.sortedByDescending { it.durationMs }
 }
@@ -643,15 +647,15 @@ private fun getDurationMs(path: String): Long? {
 }
 
 /**
- * 실제 분할 수행.
+ * 실제 분할 수행 (suspend).
  * - 원본 파일은 절대 삭제·수정·덮어쓰지 않음 (-c copy 로 새 파일만 생성)
  * - 원본과 같은 위치에 「분할mp3」 폴더를 만들고
  *   `{원본이름}_분할1.mp3`, `{원본이름}_분할2.mp3` … 로 저장
  *
- * onProgress(currentPart, totalParts, message)
+ * onProgress 는 메인 스레드에서 호출된다.
  * @return 성공/실패 메시지
  */
-fun splitMp3(
+suspend fun splitMp3(
     item: LongMp3,
     onProgress: (Int, Int, String) -> Unit
 ): String {
@@ -660,20 +664,24 @@ fun splitMp3(
 
     val parent = src.parentFile ?: return "오류: 부모 폴더를 알 수 없습니다."
     // 캐시에서 온 파일이면 저장 위치를 공용 Download 로 둔다
-    val outParent = if (parent.absolutePath.contains(File.separator + "cache")) {
+    val outParent = if (parent.absolutePath.contains("${File.separator}cache")) {
         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
     } else {
         parent
     }
     val outDir = File(outParent, OUTPUT_FOLDER_NAME)
-    if (!outDir.exists() && !outDir.mkdirs()) {
+    val mkdirOk = withContext(Dispatchers.IO) {
+        outDir.exists() || outDir.mkdirs()
+    }
+    if (!mkdirOk) {
         return "오류: '$OUTPUT_FOLDER_NAME' 폴더를 만들 수 없습니다. 권한을 확인하세요."
     }
 
-    val baseName = src.nameWithoutExtension
-        // 캐시 접두사 제거 시도
+    // 파일명에 쓸 수 없는 문자 제거
+    val rawBase = src.nameWithoutExtension
         .replace(Regex("^picked_\\d+_"), "")
         .ifBlank { File(item.displayName).nameWithoutExtension }
+    val baseName = rawBase.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "audio" }
 
     val parts = calcParts(item.durationMs)
     if (parts.isEmpty()) return "오류: 길이를 알 수 없습니다."
@@ -686,27 +694,41 @@ fun splitMp3(
         val outName = "${baseName}_분할${partNum}.mp3"
         val outFile = File(outDir, outName)
 
-        onProgress(partNum - 1, parts.size, "[$partNum/${parts.size}] $outName 생성 중…")
-
-        // -ss 를 -i 앞에 두면 빠른 탐색, -c copy 로 재인코딩 없이 자르기
-        // 원본(src)은 읽기만 하고, 출력은 항상 새 파일(outFile)
-        val cmd = buildString {
-            append("-y ")
-            append("-ss $startSec ")
-            append("-i \"${src.absolutePath}\" ")
-            append("-t $lenSec ")
-            append("-c copy ")
-            append("-map_metadata 0 ")
-            append("\"${outFile.absolutePath}\"")
+        withContext(Dispatchers.Main) {
+            onProgress(partNum - 1, parts.size, "[$partNum/${parts.size}] $outName 생성 중…")
         }
 
-        val session = FFmpegKit.execute(cmd)
+        // 인자 배열로 넘겨 경로 공백/한글 따옴표 문제를 피함. 원본은 읽기만 함.
+        val args = arrayOf(
+            "-y",
+            "-ss", startSec.toString(),
+            "-i", src.absolutePath,
+            "-t", lenSec.toString(),
+            "-c", "copy",
+            "-map_metadata", "0",
+            outFile.absolutePath
+        )
+
+        val session = try {
+            withContext(Dispatchers.IO) {
+                FFmpegKit.executeWithArguments(args)
+            }
+        } catch (t: Throwable) {
+            return "오류 (파트 $partNum): FFmpeg 실행 실패\n${t.javaClass.simpleName}: ${t.message}"
+        }
+
         if (!ReturnCode.isSuccess(session.returnCode)) {
-            val log = session.allLogsAsString.takeLast(300)
-            return "오류 (파트 $partNum): FFmpeg 실패\n$log"
+            val log = try {
+                session.allLogsAsString.takeLast(400)
+            } catch (_: Throwable) {
+                "(로그 없음)"
+            }
+            return "오류 (파트 $partNum): FFmpeg 실패 (code=${session.returnCode})\n$log"
         }
         startSec += lenSec
-        onProgress(partNum, parts.size, "[$partNum/${parts.size}] $outName 완료")
+        withContext(Dispatchers.Main) {
+            onProgress(partNum, parts.size, "[$partNum/${parts.size}] $outName 완료")
+        }
     }
 
     return "완료! ${parts.size}개 파일이\n${outDir.absolutePath}\n에 저장되었습니다.\n원본은 변경되지 않았습니다."

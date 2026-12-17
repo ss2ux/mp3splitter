@@ -73,4 +73,6 @@ dependencies {
 
     // FFmpeg (오디오 전용, 유지보수 포크)
     implementation("dev.ffmpegkit-maintained:ffmpeg-kit-audio:8.1.7")
+    // FFmpegKit 런타임 필수 (NoClassDefFoundError: smartexception 방지)
+    implementation("com.arthenica:smart-exception-java:0.2.1")
 }

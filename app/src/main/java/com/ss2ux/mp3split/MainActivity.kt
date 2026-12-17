@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -37,21 +38,18 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -59,7 +57,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,9 +76,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 
 private const val SEGMENT_SECONDS = 30 * 60   // 30분
-private const val OUTPUT_FOLDER_NAME = "분할 음원"
+/** 분할 결과를 저장할 폴더명 (원본과 같은 위치) */
+private const val OUTPUT_FOLDER_NAME = "분할mp3"
 
 private val AUDIO_PERMISSION =
     if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
@@ -132,7 +131,7 @@ fun AppRoot() {
         }
         !hasManagePerm -> {
             PermissionScreen(
-                message = "원본 파일 위치에 '분할 음원' 폴더를 만들고 저장하려면\n모든 파일 액세스 권한이 필요해요.",
+                message = "원본 파일 위치에 '분할mp3' 폴더를 만들고 저장하려면\n모든 파일 액세스 권한이 필요해요.",
                 buttonText = "권한 설정 열기",
                 onRequest = {
                     if (Build.VERSION.SDK_INT >= 30) {
@@ -168,7 +167,7 @@ fun PermissionScreen(
 }
 
 data class LongMp3(
-    val path: String,          // 절대 경로
+    val path: String,          // 절대 경로 (FFmpeg용)
     val displayName: String,
     val durationMs: Long,
     val sizeBytes: Long
@@ -186,17 +185,53 @@ fun SplitScreen() {
     var progress by remember { mutableFloatStateOf(0f) }
     var progressText by remember { mutableStateOf("") }
     var lastResult by remember { mutableStateOf<String?>(null) }
-    var refreshTick by remember { mutableIntStateOf(0) }
+    var resolvingPicker by remember { mutableStateOf(false) }
 
-    fun loadFiles() {
+    // 사용자가 직접 파일 선택
+    val pickFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            scanning = true
-            files = withContext(Dispatchers.IO) { scanLongMp3s(ctx) }
-            scanning = false
+            resolvingPicker = true
+            lastResult = null
+            val item = withContext(Dispatchers.IO) { resolveUriToLongMp3(ctx, uri) }
+            resolvingPicker = false
+            if (item == null) {
+                Toast.makeText(ctx, "파일을 열 수 없거나 길이를 알 수 없습니다.", Toast.LENGTH_LONG).show()
+            } else if (item.durationMs <= SEGMENT_SECONDS * 1000L) {
+                Toast.makeText(
+                    ctx,
+                    "30분 이하 파일입니다 (${formatDuration(item.durationMs)}). 분할할 필요가 없어요.",
+                    Toast.LENGTH_LONG
+                ).show()
+                // 그래도 선택은 가능하도록 둠
+                selected = item
+                files = listOf(item)
+            } else {
+                selected = item
+                // 목록에 없으면 맨 앞에 추가
+                files = listOf(item) + files.filter { it.path != item.path }
+            }
         }
     }
 
-    LaunchedEffect(refreshTick) { loadFiles() }
+    fun scanDownloadsOnly() {
+        scope.launch {
+            scanning = true
+            lastResult = null
+            files = withContext(Dispatchers.IO) { scanLongMp3sInDownloads(ctx) }
+            scanning = false
+            if (files.isEmpty()) {
+                Toast.makeText(ctx, "Download 폴더에 30분 넘는 MP3가 없습니다.", Toast.LENGTH_SHORT).show()
+            } else {
+                // 이전에 고른 파일이 목록에 없으면 선택 해제
+                if (selected != null && files.none { it.path == selected!!.path }) {
+                    selected = null
+                }
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 상단 바
@@ -213,35 +248,66 @@ fun SplitScreen() {
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = { refreshTick++ }, enabled = !scanning && !splitting) {
-                if (scanning) {
-                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(Icons.Default.Refresh, contentDescription = "새로고침")
-                }
-            }
         }
 
         Text(
-            "Download / Music 폴더에서 30분 넘는 MP3를 찾습니다.\n분할 결과는 원본과 같은 위치의 「분할 음원」 폴더에 저장됩니다.",
+            "파일을 직접 선택하거나, Download 폴더에서만 검색할 수 있습니다.\n" +
+                "분할 결과는 원본과 같은 위치의 「분할mp3」 폴더에 저장되며, 원본은 절대 수정·삭제되지 않습니다.",
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             lineHeight = 18.sp
         )
 
-        HorizontalDivider()
+        // 파일 선택 / Download 검색 버튼
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { pickFileLauncher.launch("audio/*") },
+                enabled = !scanning && !splitting && !resolvingPicker,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(6.dp))
+                Text("파일 선택")
+            }
+            OutlinedButton(
+                onClick = { scanDownloadsOnly() },
+                enabled = !scanning && !splitting && !resolvingPicker,
+                modifier = Modifier.weight(1f)
+            ) {
+                if (scanning) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.size(6.dp))
+                    Text("검색 중…")
+                } else {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text("Download 검색")
+                }
+            }
+        }
 
-        if (files.isEmpty() && !scanning) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
+
+        if (resolvingPicker) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(12.dp))
+                    Text("선택한 파일 확인 중…", color = Color.Gray)
+                }
+            }
+        } else if (files.isEmpty() && !scanning) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Default.MusicNote, null, Modifier.size(48.dp), tint = Color.Gray)
                     Spacer(Modifier.height(12.dp))
-                    Text("30분 넘는 MP3가 없어요", color = Color.Gray)
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { refreshTick++ }) {
-                        Text("다시 스캔")
-                    }
+                    Text("파일을 선택하거나 Download 폴더를 검색하세요", color = Color.Gray, fontSize = 14.sp)
                 }
             }
         } else {
@@ -284,11 +350,25 @@ fun SplitScreen() {
 
                 val parts = calcParts(sel.durationMs)
 
-                Text(
-                    "→ ${parts.size}개 파일로 분할 (${parts.joinToString(", ") { formatDuration(it * 1000L) }})",
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
+                if (parts.size <= 1) {
+                    Text(
+                        "30분 이하라 분할할 구간이 없습니다.",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                } else {
+                    Text(
+                        "→ ${parts.size}개 파일로 분할 (${parts.joinToString(", ") { formatDuration(it * 1000L) }})",
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    Text(
+                        "저장 예: ${File(sel.displayName).nameWithoutExtension}_분할1.mp3 …",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
 
                 Spacer(Modifier.height(12.dp))
 
@@ -305,6 +385,10 @@ fun SplitScreen() {
                 } else {
                     Button(
                         onClick = {
+                            if (parts.size <= 1) {
+                                Toast.makeText(ctx, "분할할 구간이 없습니다.", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
                             scope.launch {
                                 splitting = true
                                 progress = 0f
@@ -312,7 +396,6 @@ fun SplitScreen() {
                                 lastResult = null
                                 val result = withContext(Dispatchers.IO) {
                                     splitMp3(sel) { current, total, msg ->
-                                        // UI 상태 업데이트는 메인에서
                                         kotlinx.coroutines.runBlocking(Dispatchers.Main) {
                                             progress = current.toFloat() / total
                                             progressText = msg
@@ -321,13 +404,10 @@ fun SplitScreen() {
                                 }
                                 splitting = false
                                 lastResult = result
-                                if (result.startsWith("완료")) {
-                                    Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
-                                } else {
-                                    Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
-                                }
+                                Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
                             }
                         },
+                        enabled = parts.size > 1,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("분할 시작")
@@ -435,8 +515,11 @@ fun formatSize(bytes: Long): String {
     }
 }
 
-/** Download / Music 폴더에서 30분 넘는 MP3 찾기 */
-fun scanLongMp3s(ctx: Context): List<LongMp3> {
+/**
+ * Download 폴더에서만 30분 넘는 MP3 검색.
+ * (버튼으로만 호출 — 앱 시작 시 자동 검색하지 않음)
+ */
+fun scanLongMp3sInDownloads(ctx: Context): List<LongMp3> {
     val result = mutableListOf<LongMp3>()
     val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
     val projection = arrayOf(
@@ -444,16 +527,14 @@ fun scanLongMp3s(ctx: Context): List<LongMp3> {
         MediaStore.Audio.Media.DISPLAY_NAME,
         MediaStore.Audio.Media.DURATION,
         MediaStore.Audio.Media.SIZE,
-        MediaStore.Audio.Media.DATA,           // 절대 경로 (API 29에서도 개인 앱에서는 사용 가능)
+        MediaStore.Audio.Media.DATA,
         MediaStore.Audio.Media.RELATIVE_PATH
     )
-    val selection = "${MediaStore.Audio.Media.DURATION} > ? AND (" +
-            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR " +
-            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?)"
+    val selection = "${MediaStore.Audio.Media.DURATION} > ? AND " +
+            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
     val args = arrayOf(
         (SEGMENT_SECONDS * 1000L).toString(),
-        "Download%",
-        "Music%"
+        "Download%"
     )
 
     ctx.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
@@ -477,7 +558,96 @@ fun scanLongMp3s(ctx: Context): List<LongMp3> {
 }
 
 /**
+ * 파일 선택기 Uri → LongMp3.
+ * MANAGE_EXTERNAL_STORAGE 가 있으면 실제 경로를 우선 사용하고,
+ * 없으면 캐시에 복사한 뒤 그 경로를 사용한다.
+ * 원본 파일은 절대 수정하지 않는다.
+ */
+fun resolveUriToLongMp3(ctx: Context, uri: Uri): LongMp3? {
+    return try {
+        val displayName = queryDisplayName(ctx, uri) ?: "audio.mp3"
+        val sizeBytes = querySize(ctx, uri)
+
+        // 1) MediaStore DATA 경로 시도
+        var realPath: String? = null
+        if (uri.scheme == "content") {
+            ctx.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DATA),
+                null, null, null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (idx >= 0) realPath = c.getString(idx)
+                }
+            }
+        } else if (uri.scheme == "file") {
+            realPath = uri.path
+        }
+
+        val path: String
+        if (realPath != null && File(realPath).exists()) {
+            path = realPath
+        } else {
+            // 캐시에 복사 (원본은 건드리지 않음)
+            val cacheFile = File(ctx.cacheDir, "picked_${System.currentTimeMillis()}_$displayName")
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(cacheFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return null
+            path = cacheFile.absolutePath
+        }
+
+        val durationMs = getDurationMs(path) ?: return null
+        val size = if (sizeBytes > 0) sizeBytes else File(path).length()
+        LongMp3(path, displayName, durationMs, size)
+    } catch (e: Exception) {
+        null
+    }
+}
+
+private fun queryDisplayName(ctx: Context, uri: Uri): String? {
+    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) return c.getString(idx)
+        }
+    }
+    return uri.lastPathSegment
+}
+
+private fun querySize(ctx: Context, uri: Uri): Long {
+    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.SIZE)
+            if (idx >= 0) return c.getLong(idx)
+        }
+    }
+    return 0L
+}
+
+private fun getDurationMs(path: String): Long? {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(path)
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+    } catch (e: Exception) {
+        null
+    } finally {
+        try {
+            retriever.release()
+        } catch (_: Exception) {
+        }
+    }
+}
+
+/**
  * 실제 분할 수행.
+ * - 원본 파일은 절대 삭제·수정·덮어쓰지 않음 (-c copy 로 새 파일만 생성)
+ * - 원본과 같은 위치에 「분할mp3」 폴더를 만들고
+ *   `{원본이름}_분할1.mp3`, `{원본이름}_분할2.mp3` … 로 저장
+ *
  * onProgress(currentPart, totalParts, message)
  * @return 성공/실패 메시지
  */
@@ -489,24 +659,37 @@ fun splitMp3(
     if (!src.exists()) return "오류: 원본 파일을 찾을 수 없습니다."
 
     val parent = src.parentFile ?: return "오류: 부모 폴더를 알 수 없습니다."
-    val outDir = File(parent, OUTPUT_FOLDER_NAME)
+    // 캐시에서 온 파일이면 저장 위치를 공용 Download 로 둔다
+    val outParent = if (parent.absolutePath.contains(File.separator + "cache")) {
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    } else {
+        parent
+    }
+    val outDir = File(outParent, OUTPUT_FOLDER_NAME)
     if (!outDir.exists() && !outDir.mkdirs()) {
         return "오류: '$OUTPUT_FOLDER_NAME' 폴더를 만들 수 없습니다. 권한을 확인하세요."
     }
 
     val baseName = src.nameWithoutExtension
+        // 캐시 접두사 제거 시도
+        .replace(Regex("^picked_\\d+_"), "")
+        .ifBlank { File(item.displayName).nameWithoutExtension }
+
     val parts = calcParts(item.durationMs)
     if (parts.isEmpty()) return "오류: 길이를 알 수 없습니다."
+    if (parts.size <= 1) return "오류: 분할할 구간이 없습니다 (30분 이하)."
 
     var startSec = 0
     for ((index, lenSec) in parts.withIndex()) {
         val partNum = index + 1
-        val outName = "${baseName}_${partNum}.mp3"
+        // 예: song_분할1.mp3, song_분할2.mp3
+        val outName = "${baseName}_분할${partNum}.mp3"
         val outFile = File(outDir, outName)
 
         onProgress(partNum - 1, parts.size, "[$partNum/${parts.size}] $outName 생성 중…")
 
         // -ss 를 -i 앞에 두면 빠른 탐색, -c copy 로 재인코딩 없이 자르기
+        // 원본(src)은 읽기만 하고, 출력은 항상 새 파일(outFile)
         val cmd = buildString {
             append("-y ")
             append("-ss $startSec ")
@@ -526,5 +709,5 @@ fun splitMp3(
         onProgress(partNum, parts.size, "[$partNum/${parts.size}] $outName 완료")
     }
 
-    return "완료! ${parts.size}개 파일이\n${outDir.absolutePath}\n에 저장되었습니다."
+    return "완료! ${parts.size}개 파일이\n${outDir.absolutePath}\n에 저장되었습니다.\n원본은 변경되지 않았습니다."
 }
